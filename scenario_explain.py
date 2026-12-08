@@ -782,6 +782,124 @@ def _diff(xs, k):
     return [xs[i] - xs[i - k] for i in range(k, len(xs))]
 
 
+# ---- fast single-period evaluation: each formula is turned into a small Python function once
+def _dv(p, q):
+    return p / q if q != 0 else NAN
+
+
+def _sq(v):
+    return math.sqrt(v) if v >= 0 else NAN
+
+
+def _pc(p, q):
+    return p / q - 1 if q != 0 else NAN
+
+
+_CMP = {'<': lambda a, b: a < b, '>': lambda a, b: a > b, '<=': lambda a, b: a <= b, '>=': lambda a, b: a >= b,
+        '=': lambda a, b: a == b, '<>': lambda a, b: a != b, 'AND': lambda a, b: bool(a) and bool(b),
+        'OR': lambda a, b: bool(a) or bool(b)}
+
+
+def _cmp(op, p, q):
+    return NAN if (p != p or q != q) else (1.0 if _CMP[op](p, q) else 0.0)
+
+
+def compile_expr(node, ppy, bind=False):
+    """Turn an expression into f(get, t) -> float, the same numbers as evaluate(node, get, t, t, ppy)[0].
+    bind=True gives mk(get) -> f(t) instead, with the series looked up once.
+    Parts it does not know are left to evaluate(). Returns None if the code cannot be built."""
+    names, fbs = {}, []
+
+    def v(name):
+        if name not in names:
+            names[name] = len(names)
+        return names[name]
+
+    def tt(k):
+        return 't' if k == 0 else 't%+d' % k
+
+    def g(n, o):
+        k = n[0]
+        if k == 'num':
+            x = float(n[1])
+            return repr(x) if x == x and abs(x) != float('inf') else 'float(%r)' % repr(x)
+        if k == 'var':
+            if n[1] == 'NA':
+                return 'NAN'
+            i, lag = v(n[1]), n[2] + o
+            if lag == 0:
+                return 'v%d[t]' % i
+            if lag < 0:
+                return '(v%d[%s] if t >= %d else NAN)' % (i, tt(lag), -lag)
+            return '(v%d[%s] if %s < n%d else NAN)' % (i, tt(lag), tt(lag), i)
+        if k == 'neg':
+            return '(-%s)' % g(n[1], o)
+        if k == 'bin':
+            op = n[1]
+            a, b = g(n[2], o), g(n[3], o)
+            if op in ('+', '-', '*'):
+                return '(%s %s %s)' % (a, op, b)
+            if op == '/':
+                return '_dv(%s, %s)' % (a, b)
+            if op == '^':
+                return '_pw(%s, %s)' % (a, b)
+            if op in _CMP:
+                return '_cmp(%r, %s, %s)' % (op, a, b)
+        if k == 'call':
+            f, args = n[1].lstrip('@'), n[2]
+            try:
+                if f in ('LOG', 'LN') and len(args) == 1:
+                    return '_lg(%s)' % g(args[0], o)
+                if f == 'EXP' and len(args) == 1:
+                    return '_ex(%s)' % g(args[0], o)
+                if f == 'ABS' and len(args) == 1:
+                    return 'abs(%s)' % g(args[0], o)
+                if f in ('SQR', 'SQRT') and len(args) == 1:
+                    return '_sq(%s)' % g(args[0], o)
+                if f in ('D', 'DLOG') and 1 <= len(args) <= 3:
+                    order = int(_const(args[1])) if len(args) > 1 else 1
+                    seas = int(_const(args[2])) if len(args) > 2 else 0
+                    if order + seas <= 8:
+                        base = (lambda q: '_lg(%s)' % g(args[0], q)) if f == 'DLOG' else (lambda q: g(args[0], q))
+                        h = base
+                        for _ in range(order):
+                            h = (lambda hh: (lambda q: '(%s - %s)' % (hh(q), hh(q - 1))))(h)
+                        if seas:
+                            h = (lambda hh: (lambda q: '(%s - %s)' % (hh(q), hh(q - seas))))(h)
+                        return h(o)
+                if f in ('PCH', 'PC', 'PCHY', 'PCY', 'PCHA', 'PCA') and len(args) == 1:
+                    lag = ppy if f in ('PCHY', 'PCY') else 1
+                    e = '_pc(%s, %s)' % (g(args[0], o), g(args[0], o - lag))
+                    if f in ('PCHA', 'PCA'):
+                        e = '(_pw(1 + %s, %d) - 1)' % (e, ppy)
+                    if f in ('PC', 'PCY', 'PCA'):
+                        e = '(100 * %s)' % e
+                    return e
+                if f in ('MOVAV', 'MOVSUM') and len(args) == 2:
+                    m = int(_const(args[1]))
+                    if 1 <= m <= 40:
+                        e = ' + '.join(g(args[0], o - j) for j in range(m - 1, -1, -1))
+                        return '((%s) / %d)' % (e, m) if f == 'MOVAV' else '(%s)' % e
+            except EvalError:
+                pass
+        fbs.append(n)                         # anything else: the general evaluator, for this one period
+        return 'FB(%d, %s, G)' % (len(fbs) - 1, tt(o))
+
+    try:
+        body = g(node, 0)
+        look = ''.join('    v%d = G(%r); n%d = len(v%d)\n' % (i, nm, i, i) for nm, i in names.items())
+        if bind:
+            src = 'def f(G):\n' + look + '    def g(t):\n        return %s\n    return g\n' % body
+        else:
+            src = 'def f(G, t):\n' + look + '    return %s\n' % body
+        ns = {'NAN': NAN, '_lg': _log, '_ex': _exp, '_pw': _pow, '_dv': _dv, '_sq': _sq, '_pc': _pc,
+              '_cmp': _cmp, 'FB': lambda j, i, G: evaluate(fbs[j], G, i, i, ppy)[0]}
+        exec(compile(src, '<formula>', 'exec'), ns)
+        return ns['f']
+    except (SyntaxError, RecursionError, MemoryError, ValueError, OverflowError):
+        return None
+
+
 # periods of the loaded data, set by Model, used by date functions (@DURING, @ELEM, @SEAS, ...)
 PERIODS = {'keys': [], 'index': {}}
 
@@ -2060,7 +2178,7 @@ class Model:
             y = self._secant_implicit(eq, get, arr, t, res)
             arr[t] = y
             return y
-        target = evaluate(eq.rhs, get, t, t, self.ppy)[0] + res
+        target = self._e1(eq.rhs, get, t) + res
         if f == 'level':
             y = target
         elif f == 'dlog':
@@ -2078,7 +2196,7 @@ class Model:
         """Solve LHS(y) - RHS(y) - res = 0 when y appears on both sides in the same quarter."""
         def fn(y):
             arr[t] = y
-            return evaluate(eq.lhs, get, t, t, self.ppy)[0] - evaluate(eq.rhs, get, t, t, self.ppy)[0] - res
+            return self._e1(eq.lhs, get, t) - self._e1(eq.rhs, get, t) - res
         y0 = arr[t]
         if y0 != y0:
             y0 = arr[t - 1] if t > 0 and arr[t - 1] == arr[t - 1] else 1.0
@@ -2099,10 +2217,23 @@ class Model:
                 break
         return y1
 
+    def _e1(self, node, get, t):
+        """One period of a formula, through its compiled function (made once per formula)."""
+        cc = self.__dict__.setdefault('_cfn', {})
+        f = cc.get(id(node), 0)
+        if f == 0:
+            f = cc[id(node)] = (compile_expr(node, self.ppy), node)
+        if f[0] is None:
+            return evaluate(node, get, t, t, self.ppy)[0]
+        try:
+            return f[0](get, t)
+        except (ZeroDivisionError, OverflowError, ValueError, TypeError):
+            return evaluate(node, get, t, t, self.ppy)[0]
+
     def _secant(self, eq, get, arr, t, target):
         def fn(y):
             arr[t] = y
-            return evaluate(eq.lhs, get, t, t, self.ppy)[0] - target
+            return self._e1(eq.lhs, get, t) - target
         y0 = arr[t]
         if y0 != y0:
             y0 = arr[t - 1] if t > 0 and arr[t - 1] == arr[t - 1] else 1.0
@@ -2155,22 +2286,62 @@ class Model:
         # once; each loop is iterated on its own until it settles. (Iterating every loop together, with
         # everything downstream of any loop, made big models very slow.)
         blocks = self._blocks(nodes)
+        # each formula bound to its series once; the usual forms (y = ..., dlog(y), log(y), d(y)) done here
+        cc = self.__dict__.setdefault('_cbind', {})
+        fast = {}
+        for n in nodes:
+            form = self._form(n, eqb.get(n))
+            if form not in ('level', 'dlog', 'log', 'd'):
+                continue
+            eq = eqb.get(n) or self.eqs[n]
+            mk = cc.get(id(eq.rhs), 0)
+            if mk == 0:
+                mk = cc[id(eq.rhs)] = (compile_expr(eq.rhs, self.ppy, bind=True), eq.rhs)
+            if mk[0] is not None:
+                try:
+                    fast[n] = (form, mk[0](get))
+                except EvalError:
+                    pass
+
+        def step(n, t, r):
+            fs = fast.get(n)
+            if fs is not None:
+                form, fn = fs
+                arr = sim[n]
+                try:
+                    v = fn(t) + r
+                except (ZeroDivisionError, OverflowError, ValueError, TypeError):
+                    return self._solve(n, get, arr, t, r, eqb.get(n))
+                if form == 'level':
+                    y = v
+                elif form == 'dlog':
+                    y = arr[t - 1] * _exp(v) if t > 0 else NAN
+                elif form == 'log':
+                    y = _exp(v)
+                else:
+                    y = arr[t - 1] + v if t > 0 else NAN
+                arr[t] = y
+                return y
+            return self._solve(n, get, sim[n], t, r, eqb.get(n))
+
         ws = self.ws
         for t in range(ws, self.we + 1):
             i = t - ws
             for blk in blocks:
                 if len(blk) == 1:
                     n = blk[0]
-                    if res[n][i] == res[n][i]:      # NaN residual = equation cannot be computed here (e.g. no
-                        self._solve(n, get, sim[n], t, res[n][i], eqb.get(n))   # lag yet): keep the data value
+                    r = res[n][i]
+                    if r == r:                      # NaN residual = equation cannot be computed here (e.g. no
+                        step(n, t, r)               # lag yet): keep the data value
                     continue
                 for _ in range(200):
                     mx = 0.0
                     for n in blk:
-                        if res[n][i] != res[n][i]:
+                        r = res[n][i]
+                        if r != r:
                             continue
                         old = sim[n][t]
-                        new = self._solve(n, get, sim[n], t, res[n][i], eqb.get(n))
+                        new = step(n, t, r)
                         if new == new and old == old:
                             mx = max(mx, abs(new - old) / (1.0 + abs(old)))
                     if mx < 1e-11:
