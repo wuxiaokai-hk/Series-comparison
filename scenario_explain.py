@@ -2151,17 +2151,22 @@ class Model:
                         if s is None:
                             raise EvalError('series %s is not in the data' % name)
             return s
-        order, cyclic = self._order(nodes)
+        # Solve in dependency order, one block at a time: a variable outside any same-period loop is solved
+        # once; each loop is iterated on its own until it settles. (Iterating every loop together, with
+        # everything downstream of any loop, made big models very slow.)
+        blocks = self._blocks(nodes)
         ws = self.ws
         for t in range(ws, self.we + 1):
             i = t - ws
-            for n in order:
-                if res[n][i] == res[n][i]:      # NaN residual = equation cannot be computed here (e.g. no lag
-                    self._solve(n, get, sim[n], t, res[n][i], eqb.get(n))   # yet): keep the data value
-            if cyclic:
+            for blk in blocks:
+                if len(blk) == 1:
+                    n = blk[0]
+                    if res[n][i] == res[n][i]:      # NaN residual = equation cannot be computed here (e.g. no
+                        self._solve(n, get, sim[n], t, res[n][i], eqb.get(n))   # lag yet): keep the data value
+                    continue
                 for _ in range(200):
                     mx = 0.0
-                    for n in cyclic:
+                    for n in blk:
                         if res[n][i] != res[n][i]:
                             continue
                         old = sim[n][t]
@@ -2171,6 +2176,34 @@ class Model:
                     if mx < 1e-11:
                         break
         return sim
+
+    def _blocks(self, nodes):
+        """Same-period loops (strongly connected components) of `nodes`, upstream first.
+        Inside a loop, variables are ordered so that most links run forward (faster convergence)."""
+        ns = set(nodes)
+        preds = {n: [p for p in self._cont(n) if p in ns and p != n] for n in nodes}
+        out = []
+        for c in _scc_order(list(nodes), preds):
+            if len(c) > 2:                       # depth-first post-order on inputs: inputs before users,
+                cs, seen, placed = set(c), set(), []   # except the links that close the loop
+                for r in c:
+                    if r in seen:
+                        continue
+                    seen.add(r)
+                    work = [(r, iter(preds[r]))]
+                    while work:
+                        v, it = work[-1]
+                        for w in it:
+                            if w in cs and w not in seen:
+                                seen.add(w)
+                                work.append((w, iter(preds[w])))
+                                break
+                        else:
+                            work.pop()
+                            placed.append(v)
+                c = placed
+            out.append(list(c))
+        return out
 
     # ---- contributions of each driver to the gap (B - A) of one variable
     def dyn(self, n, periods=False):
